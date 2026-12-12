@@ -1563,19 +1563,67 @@ class InstallationManager
         }
 
         $directory = dirname($path);
-        if (! is_dir($directory) || ! is_writable($directory)) {
-            throw new RuntimeException('The environment directory is not writable.');
+        if (is_link($path)) {
+            throw new RuntimeException('The environment file is unsafe.');
         }
+        if (is_dir($directory) && is_writable($directory)) {
+            $temporary = tempnam($directory, '.env-install-');
+            if ($temporary === false || file_put_contents($temporary, $env, LOCK_EX) === false) {
+                throw new RuntimeException('The environment file could not be written.');
+            }
 
-        $temporary = tempnam($directory, '.env-install-');
-        if ($temporary === false || file_put_contents($temporary, $env, LOCK_EX) === false) {
-            throw new RuntimeException('The environment file could not be written.');
-        }
-
-        chmod($temporary, 0600);
-        if (! rename($temporary, $path)) {
-            @unlink($temporary);
-            throw new RuntimeException('The environment file could not be replaced.');
+            chmod($temporary, 0600);
+            if (! rename($temporary, $path)) {
+                @unlink($temporary);
+                throw new RuntimeException('The environment file could not be replaced.');
+            }
+        } else {
+            // EthioDeploy: keep the application directory read-only to PHP.
+            // Only update an existing, privately owned regular environment file.
+            if (! is_file($path) || ! is_writable($path) || ! @chmod($path, 0600)) {
+                throw new RuntimeException('The environment directory is not writable.');
+            }
+            clearstatcache(true, $path);
+            if (! $this->privateFileIsValid($path)) {
+                throw new RuntimeException('The environment file is unsafe.');
+            }
+            $handle = @fopen($path, 'r+b');
+            if ($handle === false) {
+                throw new RuntimeException('The environment file could not be written.');
+            }
+            try {
+                if (! flock($handle, LOCK_EX)) {
+                    throw new RuntimeException('The environment file could not be written.');
+                }
+                $stat = fstat($handle);
+                $current = @lstat($path);
+                if ($stat === false || $current === false || $stat['ino'] !== $current['ino']
+                    || $stat['dev'] !== $current['dev'] || ($stat['mode'] & 0170777) !== 0100600
+                    || $stat['nlink'] !== 1) {
+                    throw new RuntimeException('The environment file is unsafe.');
+                }
+                $previous = stream_get_contents($handle);
+                if ($previous === false) {
+                    throw new RuntimeException('The environment template could not be read.');
+                }
+                $write = static function ($handle, string $contents): bool {
+                    if (! rewind($handle)) { return false; }
+                    $offset = 0;
+                    while ($offset < strlen($contents)) {
+                        $count = @fwrite($handle, substr($contents, $offset));
+                        if ($count === false || $count === 0) { return false; }
+                        $offset += $count;
+                    }
+                    return @ftruncate($handle, strlen($contents)) && fflush($handle);
+                };
+                if (! $write($handle, $env)) {
+                    $write($handle, $previous);
+                    throw new RuntimeException('The environment file could not be written.');
+                }
+            } finally {
+                flock($handle, LOCK_UN);
+                fclose($handle);
+            }
         }
 
         config([
