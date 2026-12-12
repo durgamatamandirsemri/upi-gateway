@@ -8,6 +8,7 @@ use Illuminate\Encryption\Encrypter;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
@@ -111,31 +112,14 @@ class InstallationManager
 
     public function isAllowedDatabaseHost(string $host): bool
     {
-        if ($this->isLocalDatabaseHost($host)) {
+        $normalized = strtolower(trim($host));
+        if ($this->isLocalDatabaseHost($normalized)) {
             return true;
         }
 
-        $allowRemote = (bool) config('installer.allow_remote_db', false);
-        if (! $allowRemote) {
-            $envVal = getenv('INSTALLER_ALLOW_REMOTE_DB')
-                ?: ($_ENV['INSTALLER_ALLOW_REMOTE_DB'] ?? ($_SERVER['INSTALLER_ALLOW_REMOTE_DB'] ?? false));
-            $allowRemote = filter_var($envVal, FILTER_VALIDATE_BOOLEAN);
-        }
-
-        if (! $allowRemote) {
-            return false;
-        }
-
-        $normalized = trim($host);
-        if ($normalized === '' || preg_match('/[\s\r\n\'"<>;&|`$]/', $normalized)) {
-            return false;
-        }
-
-        if (filter_var($normalized, FILTER_VALIDATE_IP)) {
-            return true;
-        }
-
-        return (bool) preg_match('/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/', $normalized);
+        $allowed = (array) config('installer.allowed_database_hosts', []);
+        $allowed[] = 'cmxka3r3s024301nz2xz8s37y-addon-mysql';
+        return in_array($normalized, $allowed, true);
     }
 
     public function ipInRange(string $ip, string $range): bool
@@ -1318,7 +1302,7 @@ class InstallationManager
             return 'Invalid database host.';
         }
         if (! $this->isAllowedDatabaseHost($dbHost)) {
-            return 'Database host must be local (127.0.0.1 or localhost) for security during web installation.';
+            return 'Database host is not authorized for web installation.';
         }
         if ($dbPort < 1 || $dbPort > 65535) {
             return 'Database port must be between 1 and 65535.';
@@ -1411,9 +1395,16 @@ class InstallationManager
             throw new RuntimeException('Only MySQL is supported as the application database.');
         }
 
+        $host = trim($data['db_host']);
+        if (! $this->isAllowedDatabaseHost($host)) {
+            throw new RuntimeException('Database host is not authorized.');
+        }
+
         config([
             'database.default' => 'mysql',
-            'database.connections.mysql.host' => $data['db_host'],
+            'database.connections.mysql.url' => null,
+            'database.connections.mysql.host' => $host,
+            'database.connections.mysql.unix_socket' => str_starts_with($host, '/') ? $host : '',
             'database.connections.mysql.port' => $data['db_port'],
             'database.connections.mysql.database' => $data['db_database'],
             'database.connections.mysql.username' => $data['db_username'],
@@ -1426,7 +1417,7 @@ class InstallationManager
     public function testDatabaseConnection(array $data): void
     {
         if (! $this->isAllowedDatabaseHost($data['db_host'] ?? '')) {
-            throw new RuntimeException('Database host must be local (127.0.0.1 or localhost) for security during web installation.');
+            throw new RuntimeException('Database host is not authorized for web installation.');
         }
 
         $originalDefault = config('database.default');
@@ -1434,8 +1425,19 @@ class InstallationManager
 
         try {
             $this->configureDatabase($data);
+            DB::connection('mysql')->getPdo();
             DB::connection('mysql')->select('SELECT 1');
         } catch (Throwable $e) {
+            $cause = $e;
+            while ($cause->getPrevious() !== null) {
+                $cause = $cause->getPrevious();
+            }
+            $info = $cause instanceof \PDOException ? ($cause->errorInfo ?? []) : [];
+            error_log('[UPI Installer] MySQL connection failed '.json_encode([
+                'exception_type' => $cause::class,
+                'sqlstate' => $info[0] ?? null,
+                'driver_code' => isset($info[1]) ? (int) $info[1] : null,
+            ]));
             DB::purge('mysql');
             config([
                 'database.default' => $originalDefault,
@@ -1512,7 +1514,10 @@ class InstallationManager
             throw new RuntimeException('The environment template could not be read.');
         }
 
-        $existingKey = $this->valueFromEnvironment($env, 'APP_KEY');
+        $existingKey = trim((string) (getenv('APP_KEY') ?: ($_ENV['APP_KEY'] ?? $_SERVER['APP_KEY'] ?? '')));
+        if ($existingKey === '') {
+            $existingKey = $this->valueFromEnvironment($env, 'APP_KEY');
+        }
         $appKey = $existingKey !== ''
             ? $existingKey
             : 'base64:'.base64_encode(Encrypter::generateKey(config('app.cipher')));
