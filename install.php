@@ -575,7 +575,15 @@ if ($method === 'POST' && ! $error) {
                 $driverCode = isset($info[1]) ? (int) $info[1] : 0;
                 $state = (string) ($info[0] ?? '');
                 $state = preg_match('/^[A-Z0-9]{5}$/D', $state) ? $state : 'unknown';
-                error_log('[UPI Native Installer V4] '.json_encode([
+                $environmentReason = $stage === 'write_environment' ? match ($e->getMessage()) {
+                    'The environment template could not be read.' => 'ENV_TEMPLATE_READ_FAILED',
+                    'The environment directory is not writable.' => 'ENV_DIRECTORY_NOT_WRITABLE',
+                    'The environment file could not be written.' => 'ENV_TEMP_WRITE_FAILED',
+                    'The environment file could not be replaced.' => 'ENV_ATOMIC_RENAME_FAILED',
+                    default => 'ENV_OTHER_EXCEPTION',
+                } : null;
+                error_log('[UPI Native Installer V5] '.json_encode([
+                    'environment_reason' => $environmentReason,
                     'stage' => $stage,
                     'exception' => get_class($cause),
                     'sqlstate' => $state,
@@ -589,7 +597,7 @@ if ($method === 'POST' && ! $error) {
                     2026 => 'Database TLS connection failed.',
                     default => 'See server logs for the diagnostic stage.',
                 };
-                $error = 'Installer V4: '.$stage.' failed. SQLSTATE '.$state.' / MySQL '.$driverCode.'. '.$hint;
+                $error = 'Installer V5: '.$stage.' failed. '.($environmentReason ?? ('SQLSTATE '.$state.' / MySQL '.$driverCode)).'. '.$hint;
             }
         }
     } elseif ($step === 'migrate') {
