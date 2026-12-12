@@ -521,7 +521,8 @@ if ($method === 'POST' && ! $error) {
         }
 
         if (! $error) {
-            // Test connection with PDO directly
+            // Track each stage without logging credentials.
+            $stage = 'database_connection';
             try {
                 $installer->testDatabaseConnection([
                     'db_connection' => 'mysql',
@@ -532,6 +533,7 @@ if ($method === 'POST' && ! $error) {
                     'db_password' => $dbPassword,
                 ]);
 
+                $stage = 'setup_token';
                 if (empty($_SESSION['_installer_setup_authorized'])) {
                     if (! is_string($setupToken) || ! $installer->consumeSetupToken($setupToken)) {
                         http_response_code(403);
@@ -540,6 +542,7 @@ if ($method === 'POST' && ! $error) {
                 }
 
                 if (! $error) {
+                    $stage = 'write_environment';
                     // Write environment atomically
                     $installer->writeEnvironment([
                         'db_connection' => 'mysql',
@@ -552,7 +555,9 @@ if ($method === 'POST' && ! $error) {
                         'app_url' => $appUrl,
                     ]);
 
+                    $stage = 'clear_config';
                     Artisan::call('config:clear');
+                    $stage = 'session_regeneration';
                     session_regenerate_id(true);
                     unset($_SESSION['_installer_setup_token']);
                     $_SESSION['_installer_db_configured'] = true;
@@ -561,8 +566,30 @@ if ($method === 'POST' && ! $error) {
 
                     return;
                 }
-            } catch (Throwable) {
-                $error = 'Could not connect to the database with the provided credentials. Check database name, username, password and host in cPanel.';
+            } catch (Throwable $e) {
+                $cause = $e;
+                while ($cause->getPrevious() !== null) {
+                    $cause = $cause->getPrevious();
+                }
+                $info = $cause instanceof PDOException ? ($cause->errorInfo ?? []) : [];
+                $driverCode = isset($info[1]) ? (int) $info[1] : 0;
+                $state = (string) ($info[0] ?? '');
+                $state = preg_match('/^[A-Z0-9]{5}$/D', $state) ? $state : 'unknown';
+                error_log('[UPI Native Installer V4] '.json_encode([
+                    'stage' => $stage,
+                    'exception' => get_class($cause),
+                    'sqlstate' => $state,
+                    'driver_code' => $driverCode,
+                ]));
+                $hint = match ($driverCode) {
+                    1045 => 'Authentication rejected.',
+                    1044 => 'Database access denied.',
+                    1049 => 'Database not found.',
+                    2002, 2003, 2005 => 'Database network, DNS or socket connection failed.',
+                    2026 => 'Database TLS connection failed.',
+                    default => 'See server logs for the diagnostic stage.',
+                };
+                $error = 'Installer V4: '.$stage.' failed. SQLSTATE '.$state.' / MySQL '.$driverCode.'. '.$hint;
             }
         }
     } elseif ($step === 'migrate') {
